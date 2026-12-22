@@ -8,7 +8,7 @@ name: Android Native Tests
 # filter must move back into the job (a skipped workflow never reports).
 on:
   pull_request:
-    branches: [master, main]
+    branches: [master, main, fork]
     paths:
       - 'android/**'
       - 'packages/sync-core/**'
