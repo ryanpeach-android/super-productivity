@@ -490,6 +490,13 @@ jobs:
           -c.mac.notarize=false -c.mac.identity=- -c.dmg.sign=false
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # electron-builder skips code signing on pull-request builds ("Set
+          # CSC_FOR_PULL_REQUEST to true to force code signing"), which would
+          # leave the PR artifact unsigned and launchless while a tag build got
+          # an ad-hoc signature. Forcing it makes the PR exercise the same path
+          # a release does. It is safe here: there is no certificate for it to
+          # sign with, only the ad-hoc identity above.
+          CSC_FOR_PULL_REQUEST: 'true'
 
       - name: Verify DMGs and their ad-hoc signature
         run: |
