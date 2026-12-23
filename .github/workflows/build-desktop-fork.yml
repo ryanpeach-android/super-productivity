@@ -102,3 +102,96 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Electron build environment
+        uses: ./.github/actions/setup-electron-build
+
+      # electron-builder.yaml points mac.provisioningProfile at this path and
+      # the fork has no Apple secret to write it; an empty file is what
+      # upstream's empty-secret step would produce.
+      - name: Create an empty provisioning profile placeholder
+        run: touch embedded.provisionprofile
+
+      # v4.0.0
+      - name: Install npm Packages
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          # @nx/nx-darwin-arm64 + dmg-license are skipped by npm's
+          # optional-dep bug, so install them explicitly.
+          command: npm install @nx/nx-darwin-arm64 dmg-license && npm i
+
+      - run: npm run env # Generate env.generated.ts
+
+      - name: Build Frontend & Electron
+        run: npm run build
+
+      # -c.mac.notarize=false: mac.notarize is true in electron-builder.yaml,
+      #   which is a hard failure without Apple credentials in >= 26.18.
+      # -c.mac.identity=-: ad-hoc signature. macOS refuses to launch an arm64
+      #   app that carries no signature at all, so "unsigned" is not the
+      #   cheaper option it looks like.
+      # -c.dmg.sign=false: only the app inside the dmg is gatekeeper-relevant.
+      # macos-15 is arm64 and cross-builds the x64 dmg.
+      - name: Package DMGs
+        run: >
+          npm run dist:only -- --publish never --mac dmg --arm64 --x64
+          -c.mac.notarize=false -c.mac.identity=- -c.dmg.sign=false
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Verify DMGs and their ad-hoc signature
+        run: |
+          set -euo pipefail
+          builds=.tmp/app-builds
+          for arch in arm64 x64; do
+            dmg="${builds}/superProductivity-${arch}.dmg"
+            if [ ! -f "$dmg" ]; then
+              echo "::error::missing $dmg"
+              ls -1 "$builds" || true
+              exit 1
+            fi
+          done
+          apps=$(find "$builds" -type d -name '*.app' ! -path '*/Contents/*')
+          if [ -z "$apps" ]; then
+            echo "::error::no .app found to verify signing"
+            exit 1
+          fi
+          echo "$apps" | while IFS= read -r app; do
+            if codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc'; then
+              echo "ad-hoc signed: $app"
+            else
+              echo "::error::not ad-hoc signed: $app"
+              codesign -dv "$app" 2>&1 || true
+              exit 1
+            fi
+          done
+
+      - name: Attach macOS build to the release
+        if: ${{ github.ref_type == 'tag' }}
+        uses: ./.github/actions/attach-fork-release
+        with:
+          files: .tmp/app-builds/*.dmg
+
+      - name: Keep the build as an artifact
+        if: ${{ github.ref_type != 'tag' }}
+        # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac-desktop-build
+          path: .tmp/app-builds/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
