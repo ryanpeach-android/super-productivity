@@ -443,7 +443,12 @@ jobs:
   mac:
     needs: [create-release]
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    runs-on: macos-15
+    # macos-15-intel, not macos-15: GitHub reports "Due to capacity constraints,
+    # jobs targeting macOS arm64 runners may experience longer queue times", and
+    # a job that never acquires a runner is killed after 15 minutes. Electron
+    # Builder cross-builds both arches from either host, so the DMG set is the
+    # same either way.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Check out Git repository
@@ -483,7 +488,6 @@ jobs:
       #   app that carries no signature at all, so "unsigned" is not the
       #   cheaper option it looks like.
       # -c.dmg.sign=false: only the app inside the dmg is gatekeeper-relevant.
-      # macos-15 is arm64 and cross-builds the x64 dmg.
       - name: Package DMGs
         run: >
           npm run dist:only -- --publish never --mac dmg --arm64 --x64
