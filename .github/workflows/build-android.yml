@@ -1,24 +1,83 @@
-name: Build Android APK (fork)
+name: Build (fork)
+
+# Every fork build in one workflow, so `needs:` gives the order for free: on a
+# v* tag create-release makes the release, and the android/mac/linux jobs
+# publish into it. Supersync publishes a container image, not a release asset.
+#
+# The linux and mac jobs are gated to tags and manual runs below; until then
+# every branch push would pay for a macOS runner.
+#
+# This file keeps the name build-android.yml (it was the fork's only build
+# workflow) so its long-lived lines stay in git history; `name:` above is what
+# the Actions tab shows. Upstream's build.yml stays disabled - it needs Apple
+# notarization, a Windows signing service and snap store credentials.
 on:
   push:
-    branches: [master, release/*, test/git-actions]
+    branches:
+      - master
+      - release/*
+      - test/git-actions
+      - personal/desktop-release # TEMPORARY dev trigger; removed before merge
     tags:
       - v*
   workflow_dispatch:
-    inputs: {}
+    inputs:
+      ref:
+        description: 'Existing vX.Y.Z[-pre] tag to build and publish'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
-# Per-ref so rapid non-tag master pushes supersede each other (newest dev build
-# wins). Groups are keyed by ref, so a master push can never cancel a `v*` tag
-# release build (different ref = different group).
+# A superseded branch push cancels the build it replaced (the newest dev build
+# wins), but a tagged release is never cancelled: every tag is its own group,
+# and a half-uploaded release is worse than a slow one.
 concurrency:
-  group: build-android-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-fork-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # This job owns the fork release. It runs on every trigger and gates only
+      # this step: the build jobs `needs:` it, and a skipped job would skip them
+      # too. Every other job only publishes into the release it makes here.
+      - name: Create the fork release if it does not exist
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "release ${TAG} already exists; leaving its notes alone"
+            exit 0
+          fi
+
+          note1="Fork build ${TAG}: macOS DMGs (arm64, x64), Linux"
+          note2="AppImage/deb and the Android APK."
+          note3="The macOS app is ad-hoc signed and NOT notarized."
+          note4="After installing it, run this once:"
+          note5='xattr -dr com.apple.quarantine'
+          note6='"/Applications/Super Productivity.app"'
+          notes="${note1} ${note2}"$'\n\n'"${note3} ${note4}"$'\n\n'
+          notes="${notes}${note5} ${note6}"
+
+          prerelease=()
+          case "$TAG" in
+            *RC*|*rc*|*beta*|*alpha*) prerelease=(--prerelease) ;;
+          esac
+
+          gh release create "$TAG" --repo "$REPO" --target "$SHA" \
+            --title "$TAG" ${prerelease[@]+"${prerelease[@]}"} \
+            --notes "$notes"
   build-android:
+    needs: [create-release]
     runs-on: ubuntu-latest
     env:
       UNSPLASH_KEY: ${{ secrets.UNSPLASH_KEY }}
@@ -261,37 +320,328 @@ jobs:
       # two tag-triggered workflows never race to create it. The fallback create
       # below exists so a broken desktop workflow cannot also block the APK;
       # when it fires, the warning names what happened.
-      - name: Create GitHub Release with the APK
+      # create-release above owns the release, so this job only publishes into
+      # it. No wait loop, no fallback: the ordering is the job graph.
+      - name: Publish the APK to the release
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: ./.github/actions/attach-fork-release
+        with:
+          files: android/app/build/outputs/apk/play/release/*.apk
+
+  linux:
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Electron build environment
+        uses: ./.github/actions/setup-electron-build
+
+      # v4.0.0
+      - name: Install npm Packages
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          command: npm i
+
+      - run: npm run env # Generate env.generated.ts
+
+      - name: Build Frontend & Electron
+        run: npm run build
+
+      # dist:only is the repo's own electron-builder entry point. Narrowing the
+      # target list here is what keeps the rpm and snap toolchains out of the
+      # fork build, and --publish never because the upload below owns the
+      # release.
+      - name: Package AppImage and deb
+        run: >
+          npm run dist:only -- --publish never
+          --linux AppImage deb
+
+      - name: Verify the Linux artifact set
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          apks=(android/app/build/outputs/apk/play/release/*.apk)
-          if [ ${#apks[@]} -eq 0 ]; then
-            echo "::error::no play release APK found to attach to ${TAG}"
+          builds=.tmp/app-builds
+          appimage=$(find $builds -maxdepth 1 -name '*.AppImage' -print -quit)
+          deb=$(find $builds -maxdepth 1 -name '*.deb' -print -quit)
+          if [ -z "$appimage" ]; then
+            echo "::error::no AppImage produced"
             exit 1
           fi
-          deadline=$((SECONDS + 600))
-          until gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; do
-            if [ ${SECONDS} -ge ${deadline} ]; then
-              warn="release ${TAG} never appeared;"
-              warn="${warn} creating it as a fallback"
-              echo "::warning::${warn}"
-              notes="Fork build ${TAG}: signed sideload APK."
-              notes="${notes} Created by the APK job:"
-              notes="${notes} build-desktop-fork.yml did not"
-              notes="${notes} create the release."
-              gh release create "${TAG}" \
-                --repo "${REPO}" \
-                --target "${GITHUB_SHA}" \
-                --title "${TAG}" \
-                --notes "$notes"
-              break
-            fi
-            sleep 15
-          done
-          gh release upload "${TAG}" "${apks[@]}" --repo "${REPO}" --clobber
+          if [ -z "$deb" ]; then
+            echo "::error::no .deb produced"
+            exit 1
+          fi
+          case "$appimage" in
+            *superProductivity-x86_64.AppImage) ;;
+            *) echo "::error::unexpected AppImage: $appimage"; exit 1 ;;
+          esac
+          case "$deb" in
+            *superProductivity-amd64.deb) ;;
+            *) echo "::error::unexpected deb: $deb"; exit 1 ;;
+          esac
+          # Regression guard for the patched desktop entry (#11117).
+          bash tools/assert-deb-desktop-exec.sh "$deb"
+
+      - name: Publish to the release
+        if: ${{ github.ref_type == 'tag' }}
+        uses: ./.github/actions/attach-fork-release
+        with:
+          files: |
+            .tmp/app-builds/*.AppImage
+            .tmp/app-builds/*.deb
+
+      - name: Keep the build as an artifact
+        if: ${{ github.ref_type != 'tag' }}
+        # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-desktop-build
+          path: |
+            .tmp/app-builds/*.AppImage
+            .tmp/app-builds/*.deb
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  mac:
+    needs: [create-release]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Electron build environment
+        uses: ./.github/actions/setup-electron-build
+
+      # electron-builder.yaml points mac.provisioningProfile at this path and
+      # the fork has no Apple secret to write it; an empty file is what
+      # upstream's empty-secret step would produce.
+      - name: Create an empty provisioning profile placeholder
+        run: touch embedded.provisionprofile
+
+      # v4.0.0
+      - name: Install npm Packages
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          # @nx/nx-darwin-arm64 + dmg-license are skipped by npm's
+          # optional-dep bug, so install them explicitly.
+          command: npm install @nx/nx-darwin-arm64 dmg-license && npm i
+
+      - run: npm run env # Generate env.generated.ts
+
+      - name: Build Frontend & Electron
+        run: npm run build
+
+      # -c.mac.notarize=false: mac.notarize is true in electron-builder.yaml,
+      #   which is a hard failure without Apple credentials in >= 26.18.
+      # -c.mac.identity=-: ad-hoc signature. macOS refuses to launch an arm64
+      #   app that carries no signature at all, so "unsigned" is not the
+      #   cheaper option it looks like.
+      # -c.dmg.sign=false: only the app inside the dmg is gatekeeper-relevant.
+      # macos-15 is arm64 and cross-builds the x64 dmg.
+      - name: Package DMGs
+        run: >
+          npm run dist:only -- --publish never --mac dmg --arm64 --x64
+          -c.mac.notarize=false -c.mac.identity=- -c.dmg.sign=false
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Verify DMGs and their ad-hoc signature
+        run: |
+          set -euo pipefail
+          builds=.tmp/app-builds
+          for arch in arm64 x64; do
+            dmg="${builds}/superProductivity-${arch}.dmg"
+            if [ ! -f "$dmg" ]; then
+              echo "::error::missing $dmg"
+              ls -1 "$builds" || true
+              exit 1
+            fi
+          done
+          apps=$(find "$builds" -type d -name '*.app' ! -path '*/Contents/*')
+          if [ -z "$apps" ]; then
+            echo "::error::no .app found to verify signing"
+            exit 1
+          fi
+          echo "$apps" | while IFS= read -r app; do
+            if codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc'; then
+              echo "ad-hoc signed: $app"
+            else
+              echo "::error::not ad-hoc signed: $app"
+              codesign -dv "$app" 2>&1 || true
+              exit 1
+            fi
+          done
+
+      - name: Keep the build as an artifact
+        if: ${{ github.ref_type != 'tag' }}
+        # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac-desktop-build
+          path: .tmp/app-builds/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  supersync:
+    name: Build and push the SuperSync image to GHCR
+    # Publishes a package, not a release asset, so it needs the release's
+    # packages: write and nothing else. Tag validation inside the job is what
+    # rejects a dispatch without a usable ref.
+    # inputs is empty on push, so this is "a tag, or a dispatch that named one".
+    if: github.ref_type == 'tag' || inputs.ref != ''
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Harden Runner
+        # yamllint disable rule:line-length
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        # yamllint enable rule:line-length
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
+            registry.npmjs.org:443
+            dl-cdn.alpinelinux.org:443
+            objects.githubusercontent.com:443
+
+      # Same shape as upstream's release job: the tag must look like a version
+      # before anything is built, and a prerelease is allowed but must not move
+      # `latest`.
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        env:
+          RAW_TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [[ ! "$RAW_TAG" =~ $pattern ]]; then
+            echo "::error::expected vX.Y.Z[-pre], got: $RAW_TAG"
+            exit 1
+          fi
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$RAW_TAG" == *-* ]]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          # Full history: `git log -1 -- <paths>` needs the commit that last
+          # changed the image inputs, which may be older than the tag's tree.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same computation as upstream's workflow and deploy.sh, on the tag's
+      # tree.
+      # This workflow file is deliberately NOT in the path list: the image does
+      # not contain it, and leaving it out keeps the label equal to what an
+      # upstream build of the same commit writes.
+      - name: Resolve image source revision
+        id: source-ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(git log -1 --format=%H -- \
+            .dockerignore \
+            package.json \
+            package-lock.json \
+            packages/shared-schema \
+            packages/sync-core \
+            packages/super-sync-server)"
+          if [ -z "$revision" ]; then
+            echo "::error::Could not resolve the image source revision"
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        # yamllint disable rule:line-length
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        # yamllint enable rule:line-length
+
+      # Raw tags instead of type=semver: on a dispatch the checked-out ref is
+      # the default branch, so semver parsing of github.ref yields nothing.
+      - name: Extract metadata (tags)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/supersync
+          tags: |
+            type=raw,value=${{ steps.tag.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.tag.outputs.latest }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: ./packages/super-sync-server/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VCS_REF=${{ steps.source-ref.outputs.revision }}
+          # amd64 only on purpose: the builder stage pins $BUILDPLATFORM, so an
+          # arm64 leg re-runs npm ci and prisma generate under QEMU for no gain
+          # unless an arm64 host needs the image.
+          platforms: linux/amd64
+          # No consumer of provenance attestations; it would add an untagged
+          # child manifest per build.
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summarize
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          REVISION: ${{ steps.source-ref.outputs.revision }}
+        run: |
+          {
+            echo "### SuperSync image published"
+            echo
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+            echo
+            echo "Revision label: \`${REVISION}\`"
+            echo
+            echo "Self-host against it with:"
+            echo
+            echo '```sh'
+            echo "SUPERSYNC_IMAGE=$(echo "$TAGS" | head -1) docker compose \\"
+            echo "  -f packages/super-sync-server/docker-compose.yml up -d"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
