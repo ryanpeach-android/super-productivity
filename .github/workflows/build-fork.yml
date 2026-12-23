@@ -536,15 +536,15 @@ jobs:
           overwrite: true
 
   supersync:
-    name: Build and push the SuperSync image to GHCR
-    # Publishes a package, not a release asset, so it needs the release's
-    # packages: write and nothing else. Tag validation inside the job is what
-    # rejects a dispatch without a usable ref.
-    # A tag, or a dispatch that named one. The event check is explicit because
+    name: Build the SuperSync image (push on tags only)
+    # Builds on every trigger; only a tag (or a dispatch naming one) pushes the
+    # image to GHCR. A pull request therefore proves the image still builds
+    # without being able to publish. The explicit event check matters because
     # `inputs` is null on push/pull_request events.
-    if: >
-      github.ref_type == 'tag' ||
-      (github.event_name == 'workflow_dispatch' && inputs.ref != '')
+    env:
+      PUBLISH: >-
+        ${{ github.ref_type == 'tag' ||
+        (github.event_name == 'workflow_dispatch' && inputs.ref != '') }}
     permissions:
       contents: read
       packages: write
@@ -569,6 +569,7 @@ jobs:
       # before anything is built, and a prerelease is allowed but must not move
       # `latest`.
       - name: Resolve tag
+        if: env.PUBLISH == 'true'
         id: tag
         shell: bash
         env:
@@ -588,6 +589,7 @@ jobs:
           fi
 
       - name: Check out the tag
+        if: env.PUBLISH == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
@@ -597,11 +599,19 @@ jobs:
           persist-credentials: false
 
       - name: Log in to GitHub Container Registry
+        if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v2
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check out the pull request
+        if: env.PUBLISH != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       # Same computation as upstream's workflow and deploy.sh, on the tag's
       # tree.
@@ -634,6 +644,7 @@ jobs:
       # Raw tags instead of type=semver: on a dispatch the checked-out ref is
       # the default branch, so semver parsing of github.ref yields nothing.
       - name: Extract metadata (tags)
+        if: env.PUBLISH == 'true'
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
         with:
@@ -647,7 +658,7 @@ jobs:
         with:
           context: .
           file: ./packages/super-sync-server/Dockerfile
-          push: true
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -663,6 +674,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Summarize
+        if: env.PUBLISH == 'true'
         shell: bash
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
