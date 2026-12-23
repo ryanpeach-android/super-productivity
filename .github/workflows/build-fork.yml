@@ -17,9 +17,11 @@ on:
       - master
       - release/*
       - test/git-actions
-      - personal/desktop-release # TEMPORARY dev trigger; removed before merge
     tags:
       - v*
+  # Pull requests build everything and publish nothing: every publishing step
+  # below is gated on a v* tag, and create-release makes no release off-tag.
+  pull_request:
   workflow_dispatch:
     inputs:
       ref:
@@ -356,6 +358,7 @@ jobs:
 
   linux:
     needs: [create-release]
+    if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -439,6 +442,7 @@ jobs:
 
   mac:
     needs: [create-release]
+    if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -514,6 +518,12 @@ jobs:
             fi
           done
 
+      - name: Publish to the release
+        if: ${{ github.ref_type == 'tag' }}
+        uses: ./.github/actions/attach-fork-release
+        with:
+          files: .tmp/app-builds/*.dmg
+
       - name: Keep the build as an artifact
         if: ${{ github.ref_type != 'tag' }}
         # v7.0.2
@@ -530,8 +540,11 @@ jobs:
     # Publishes a package, not a release asset, so it needs the release's
     # packages: write and nothing else. Tag validation inside the job is what
     # rejects a dispatch without a usable ref.
-    # inputs is empty on push, so this is "a tag, or a dispatch that named one".
-    if: github.ref_type == 'tag' || inputs.ref != ''
+    # A tag, or a dispatch that named one. The event check is explicit because
+    # `inputs` is null on push/pull_request events.
+    if: >
+      github.ref_type == 'tag' ||
+      (github.event_name == 'workflow_dispatch' && inputs.ref != '')
     permissions:
       contents: read
       packages: write
