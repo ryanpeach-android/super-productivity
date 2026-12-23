@@ -1,0 +1,21 @@
+name: Build Desktop (fork)
+
+# Fork-only release path for the desktop app. Upstream's build.yml needs Apple
+# notarization, a Windows signing service and snap store credentials, none of
+# which the fork has, so it stays disabled here. This workflow needs no secret
+# beyond GITHUB_TOKEN, and the repo is public, so it costs nothing to run.
+on:
+  push:
+    tags:
+      - v*
+    branches: [personal/desktop-release] # TEMPORARY dev harness; removed before merge
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Packaging is never cancelled: a half-uploaded release is worse than a slow
+# one, and each tag is its own group so releases cannot supersede each other.
+concurrency:
+  group: build-desktop-fork-${{ github.ref }}
+  cancel-in-progress: false
