@@ -1,0 +1,163 @@
+# Fork-owned SuperSync image publish. Upstream's supersync-docker.yml is guarded
+# by `github.repository == 'super-productivity/super-productivity'`, so on this
+# fork it can never publish. A separate file also survives `upstream` merges.
+#
+# A `v*` tag is cut by Build Android APK (fork), which creates the GitHub Release
+# for the same tag; this workflow adds the server image for that commit.
+name: SuperSync Image (fork)
+
+on:
+  push:
+    tags:
+      - v*
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Existing vX.Y.Z[-pre] tag to build and publish'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+# One group per tag so two tags never queue behind each other, and no
+# cancel-in-progress: interrupting a run between the manifest push and the index
+# push leaves a dangling layer set behind a tag that later resolves oddly.
+concurrency:
+  group: supersync-fork-image-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and push to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
+            registry.npmjs.org:443
+            dl-cdn.alpinelinux.org:443
+            objects.githubusercontent.com:443
+
+      # Same shape as upstream's release job: the tag must look like a version
+      # before anything is built, and a prerelease is allowed but must not move
+      # `latest`.
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        env:
+          RAW_TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag must look like vX.Y.Z or vX.Y.Z-pre, got: $RAW_TAG"
+            exit 1
+          fi
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$RAW_TAG" == *-* ]]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          # Full history: `git log -1 -- <paths>` needs the commit that last
+          # changed the image inputs, which may be older than the tag's tree.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same computation as upstream's workflow and deploy.sh, on the tag's tree.
+      # This workflow file is deliberately NOT in the path list: the image does
+      # not contain it, and leaving it out keeps the label equal to what an
+      # upstream build of the same commit writes.
+      - name: Resolve image source revision
+        id: source-ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(git log -1 --format=%H -- \
+            .dockerignore \
+            package.json \
+            package-lock.json \
+            packages/shared-schema \
+            packages/sync-core \
+            packages/super-sync-server)"
+          if [ -z "$revision" ]; then
+            echo "::error::Could not resolve the SuperSync image source revision"
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Raw tags instead of type=semver: on a dispatch the checked-out ref is the
+      # default branch, so semver parsing of github.ref would yield nothing.
+      - name: Extract metadata (tags)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/supersync
+          tags: |
+            type=raw,value=${{ steps.tag.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.tag.outputs.latest }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./packages/super-sync-server/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VCS_REF=${{ steps.source-ref.outputs.revision }}
+          # amd64 only on purpose: the builder stage pins $BUILDPLATFORM, so an
+          # arm64 leg re-runs npm ci and prisma generate under QEMU for no gain
+          # unless an arm64 host needs the image.
+          platforms: linux/amd64
+          # No consumer of provenance attestations; it would add an untagged
+          # child manifest per build.
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summarize
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          REVISION: ${{ steps.source-ref.outputs.revision }}
+        run: |
+          {
+            echo "### SuperSync image published"
+            echo
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+            echo
+            echo "Revision label: \`${REVISION}\`"
+            echo
+            echo "Self-host against it with:"
+            echo
+            echo '```sh'
+            echo "SUPERSYNC_IMAGE=$(echo "$TAGS" | head -1) docker compose \\"
+            echo "  -f packages/super-sync-server/docker-compose.yml up -d"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
