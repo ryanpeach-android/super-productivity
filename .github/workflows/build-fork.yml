@@ -94,27 +94,33 @@ jobs:
         with:
           node-version-file: .nvmrc
       - name: Setup Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: 'temurin'
           java-version: 21
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        # yamllint disable rule:line-length
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        # yamllint enable rule:line-length
       #      - name: Build with Gradle
       #        run: ./gradlew build
       - name: Setup android-sdk
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        # yamllint disable rule:line-length
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        # yamllint enable rule:line-length
         with:
           accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: true #make accepting the android sdk license verbose
+          # accept-android-sdk-licenses above is passed as packages
+          log-accepted-android-sdk-licenses: true
           packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
 
       - name: Get npm cache directory
         id: npm-cache-dir
         run: |
-          echo "dir=$(npm config get cache)" >> $GITHUB_OUTPUT
+          echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        id: npm-cache # use this to check for `cache-hit` ==> if: steps.npm-cache.outputs.cache-hit != 'true'
+        # cache-hit check: if: steps.npm-cache.outputs.cache-hit != 'true'
+        id: npm-cache
         with:
           path: ${{ steps.npm-cache-dir.outputs.dir }}
           key: ${{ runner.os }}-node22-${{ hashFiles('**/package-lock.json') }}
@@ -130,14 +136,17 @@ jobs:
           RELEASE_KEYSTORE_ALIAS: ${{ secrets.DROID_KEYSTORE_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.DROID_KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.DROID_KEYSTORE_BASE_64 }}" | base64 --decode > keystore.jks
+          echo "${{ secrets.DROID_KEYSTORE_BASE_64 }}" \
+            | base64 --decode > keystore.jks
 
       # --- Per-push dev build (non-tag master pushes only) --------------------
-      # On plain master pushes the release-signed APK is otherwise artifact-only;
+      # On plain master pushes the release-signed APK is otherwise
+      # artifact-only;
       # here we stamp it with a dev versionCode and (after Build) ship it to the
       # Play `internal` track so a fresh build auto-updates on the phone. All
       # steps are gated to refs/heads/master (non-tag), so the tag/release path
-      # is untouched. Nothing is committed — the versionCode is only sed'd into
+      # is untouched. Nothing is committed — the versionCode is only
+      # sed'd into
       # the working copy of build.gradle at build time.
       - name: Compute dev versionCode
         id: devvc
@@ -152,12 +161,13 @@ jobs:
         # release-critical build; on failure `applied` stays unset and the Play
         # upload below is skipped (the artifact build still succeeds).
         continue-on-error: true
-        if: github.ref == 'refs/heads/master' && steps.devvc.outputs.skip == 'false'
+        if: github.ref_name == 'master' && steps.devvc.outputs.skip == 'false'
         env:
           CODE: ${{ steps.devvc.outputs.code }}
         run: |
           set -euo pipefail
-          sed -i -E "s/versionCode [0-9_]+/versionCode ${CODE}/" android/app/build.gradle
+          pattern="s/versionCode [0-9_]+/versionCode ${CODE}/"
+          sed -i -E "$pattern" android/app/build.gradle
           grep -qE "versionCode ${CODE}( |$)" android/app/build.gradle \
             || { echo "::error::versionCode override did not apply"; exit 1; }
           grep -nE 'versionCode [0-9_]+' android/app/build.gradle
@@ -171,8 +181,10 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.DROID_KEY_PASSWORD }}
 
       # Keep-rule failures are silent (a stripped @JavascriptInterface method or
-      # WorkManager worker builds fine, it just never runs) and android-tests.yml
-      # only guards PRs — this workflow ships every master push straight to the
+      # WorkManager worker builds fine, it just never runs) and
+      # android-tests.yml
+      # only guards PRs — this workflow ships every master push straight to
+      # the
       # Play internal track, so gate the publish on the mapping R8 produced.
       # R8 runs per variant and both flavors ship from master, so check each
       # mapping — playRelease passing says nothing about fdroidRelease.
@@ -189,7 +201,8 @@ jobs:
           shopt -s nullglob
           mappings=(android/app/build/outputs/mapping/*Release/mapping.txt)
           if [ ${#mappings[@]} -eq 0 ]; then
-            echo "Minification is off (#9784) — R8 emitted no release mapping, nothing to verify."
+            echo "Minification is off (#9784): R8 emitted no release mapping,"
+            echo "so there is nothing to verify."
             exit 0
           fi
           for variant in playRelease fdroidRelease; do
@@ -199,9 +212,11 @@ jobs:
           done
 
       # Play requires 16 KB-aligned native libraries for apps targeting Android
-      # 15+. Misalignment is silent at build time and only surfaces at upload (or
+      # 15+. Misalignment is silent at build time and only surfaces at upload
+      # (or
       # as a crash on 16 KB-page devices), so gate the release on it here.
-      # `-c` is check-only and `-P 16` needs build-tools 35+; the trailing `4` is
+      # `-c` is check-only and `-P 16` needs build-tools 35+; the trailing `4`
+      # is
       # zipalign's mandatory <align> argument for everything that is not an .so.
       #
       # Scope, so nobody over-trusts a green run: this checks the *zip entry
@@ -209,7 +224,8 @@ jobs:
       # compressed" whatever its offset, and zipalign never parses the ELF, so a
       # prebuilt lib with 4 KB p_align also passes (that needs Google's separate
       # check_elf_alignment.sh). AGP stores native libs uncompressed by default,
-      # so today — with no .so in the APK at all — this is a cheap guard for the
+      # so today — with no .so in the APK at all — this is a cheap guard for
+      # the
       # day a plugin adds one, not proof of 16 KB compliance.
       - name: Verify 16 KB native page alignment
         run: |
@@ -225,7 +241,7 @@ jobs:
             zipalign="$(printf '%s\n' "${candidates[@]}" | sort -V | tail -1)"
           fi
           if [ -z "${zipalign}" ]; then
-            echo "::error::zipalign not found under ${sdk:-<unset ANDROID_HOME>}/build-tools"
+            echo "::error::no zipalign in ${sdk:-<unset ANDROID_HOME>}"
             exit 1
           fi
           apks=(android/app/build/outputs/apk/*/release/*.apk)
@@ -257,12 +273,13 @@ jobs:
           for apk in "${apks[@]}"; do
             # Listing captured first: piping straight into `grep -q` makes grep
             # exit on the first match, unzip die of SIGPIPE, and pipefail report
-            # that 141 as the pipeline status — so the `if` reads false and the
+            # that 141 as the pipeline status — so the `if` reads false and
+            # the
             # check passes on exactly the APKs it should catch.
             listing="$(unzip -l "${apk}")"
-            if printf '%s\n' "${listing}" \
-              | grep -E 'assets/public/(ngsw|safety-worker|worker-basic|sw\.js)'; then
-              echo "::error::${apk} ships service-worker assets; the strip in sync:android did not run (#4155)"
+            sw='assets/public/(ngsw|safety-worker|worker-basic|sw\.js)'
+            if printf '%s\n' "${listing}" | grep -E "${sw}"; then
+              echo "::error::${apk} ships service-worker assets (#4155)"
               exit 1
             fi
           done
@@ -270,33 +287,42 @@ jobs:
       # APK is now signed automatically by Gradle using signingConfig
 
       - name: 'Upload APK files'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: sup-android-release
           path: android/app/build/outputs/apk/**/*.apk
 
       # Ship the dev-versioned APK to the Play `internal` track (non-tag master
-      # pushes only, and only when the versionCode was actually applied). This is
+      # pushes only, and only when the versionCode was actually applied). This
+      # is
       # the same track the tag build stages real releases on below; dev builds
-      # (code base+1..999) and releases (base+9000) stay distinct by versionCode,
+      # (code base+1..999) and releases (base+9000) stay distinct by
+      # versionCode,
       # so they interleave on the track without colliding. Chosen over a closed
       # track because internal testing skips review, so builds land in minutes.
       - name: Upload dev build to Play (internal track)
-        # continue-on-error: re-runs (same commit -> same versionCode, which Play
-        # rejects as already used), the post-release window (a just-tagged release
+        # continue-on-error: re-runs (same commit -> same versionCode, which
+        # Play
+        # rejects as already used), the post-release window (a just-tagged
+        # release
         # has a higher code on this track until the tag propagates to the dev
         # step — closed by `git push --follow-tags`), and transient Play API
         # errors must not fail the release-critical workflow.
         continue-on-error: true
-        if: github.ref == 'refs/heads/master' && steps.applyvc.outputs.applied == 'true'
-        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        # yamllint disable rule:line-length
+        if: github.ref_name == 'master' && steps.applyvc.outputs.applied == 'true'
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5
+        # yamllint enable rule:line-length
         with:
+          # yamllint disable rule:line-length
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          # yamllint enable rule:line-length
           packageName: com.superproductivity.superproductivity
           releaseFiles: android/app/build/outputs/apk/play/release/*.apk
-          # Deobfuscates Play Console crash/ANR stack traces of the minified build.
+          # Deobfuscates Play Console crash/ANR stack traces of the minified
+          # build.
           mappingFile: android/app/build/outputs/mapping/playRelease/mapping.txt
-          releaseName: 'dev ${{ steps.devvc.outputs.code }} (${{ steps.devvc.outputs.sha }})'
+          releaseName: 'dev ${{ steps.devvc.outputs.code }}'
           tracks: internal
           status: completed
 
@@ -369,8 +395,8 @@ jobs:
         run: |
           set -euo pipefail
           builds=.tmp/app-builds
-          appimage=$(find $builds -maxdepth 1 -name '*.AppImage' -print -quit)
-          deb=$(find $builds -maxdepth 1 -name '*.deb' -print -quit)
+          appimage=$(find "$builds" -maxdepth 1 -name '*.AppImage' -print -quit)
+          deb=$(find "$builds" -maxdepth 1 -name '*.deb' -print -quit)
           if [ -z "$appimage" ]; then
             echo "::error::no AppImage produced"
             exit 1
