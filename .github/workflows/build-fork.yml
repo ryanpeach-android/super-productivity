@@ -473,9 +473,14 @@ jobs:
           max_attempts: 3
           retry_wait_seconds: 15
           shell: bash
-          # @nx/nx-darwin-arm64 + dmg-license are skipped by npm's
-          # optional-dep bug, so install them explicitly.
-          command: npm install @nx/nx-darwin-arm64 dmg-license && npm i
+          # The nx and dmg-license native packages are skipped by npm's
+          # optional-dep bug, so install them explicitly. The nx one must match
+          # the runner's arch: npm rejects the arm64 build on an x64 host with
+          # EBADPLATFORM rather than ignoring it.
+          command: >
+            npm install
+            "@nx/nx-darwin-$(uname -m | sed 's/x86_64/x64/')"
+            dmg-license && npm i
 
       - run: npm run env # Generate env.generated.ts
 
