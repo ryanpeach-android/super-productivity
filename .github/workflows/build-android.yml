@@ -255,6 +255,10 @@ jobs:
       # Fork variant: no build.yml cross-platform release to wait for and no
       # Google Play credentials. On a v* tag this creates the GitHub Release
       # on the fork itself and attaches the signed play-release APK.
+      #
+      # build-desktop-fork.yml also triggers on v* tags, so it may create this
+      # release first (or attach to it after). Create only when missing and
+      # upload with --clobber, rather than assuming this job owns the release.
       - name: Create GitHub Release with the APK
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -265,11 +269,21 @@ jobs:
             echo "::error::no play release APK found to attach to ${TAG}"
             exit 1
           fi
-          gh release create "${TAG}" "${apks[@]}" \
+          if gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; then
+            echo "release ${TAG} already exists; attaching the APK"
+          elif gh release create "${TAG}" \
             --repo "${REPO}" \
             --target "${GITHUB_SHA}" \
             --title "${TAG}" \
-            --notes "Fork build ${TAG}: signed sideload APK."
+            --notes "Fork build ${TAG}: signed sideload APK."; then
+            echo "created release ${TAG}"
+          elif gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; then
+            echo "release ${TAG} was created concurrently"
+          else
+            echo "::error::could not create release ${TAG}"
+            exit 1
+          fi
+          gh release upload "${TAG}" "${apks[@]}" --repo "${REPO}" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
