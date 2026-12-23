@@ -256,9 +256,11 @@ jobs:
       # Google Play credentials. On a v* tag this creates the GitHub Release
       # on the fork itself and attaches the signed play-release APK.
       #
-      # build-desktop-fork.yml also triggers on v* tags, so it may create this
-      # release first (or attach to it after). Create only when missing and
-      # upload with --clobber, rather than assuming this job owns the release.
+      # build-desktop-fork.yml OWNS the fork release on v* tags; this job only
+      # publishes into it, waiting (bounded) for the release to appear so the
+      # two tag-triggered workflows never race to create it. The fallback create
+      # below exists so a broken desktop workflow cannot also block the APK;
+      # when it fires, the warning names what happened.
       - name: Create GitHub Release with the APK
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -269,20 +271,25 @@ jobs:
             echo "::error::no play release APK found to attach to ${TAG}"
             exit 1
           fi
-          if gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; then
-            echo "release ${TAG} already exists; attaching the APK"
-          elif gh release create "${TAG}" \
-            --repo "${REPO}" \
-            --target "${GITHUB_SHA}" \
-            --title "${TAG}" \
-            --notes "Fork build ${TAG}: signed sideload APK."; then
-            echo "created release ${TAG}"
-          elif gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; then
-            echo "release ${TAG} was created concurrently"
-          else
-            echo "::error::could not create release ${TAG}"
-            exit 1
-          fi
+          deadline=$((SECONDS + 600))
+          until gh release view "${TAG}" --repo "${REPO}" > /dev/null 2>&1; do
+            if [ ${SECONDS} -ge ${deadline} ]; then
+              warn="release ${TAG} never appeared;"
+              warn="${warn} creating it as a fallback"
+              echo "::warning::${warn}"
+              notes="Fork build ${TAG}: signed sideload APK."
+              notes="${notes} Created by the APK job:"
+              notes="${notes} build-desktop-fork.yml did not"
+              notes="${notes} create the release."
+              gh release create "${TAG}" \
+                --repo "${REPO}" \
+                --target "${GITHUB_SHA}" \
+                --title "${TAG}" \
+                --notes "$notes"
+              break
+            fi
+            sleep 15
+          done
           gh release upload "${TAG}" "${apks[@]}" --repo "${REPO}" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

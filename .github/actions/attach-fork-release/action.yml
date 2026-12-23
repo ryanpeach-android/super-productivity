@@ -1,24 +1,23 @@
-name: 'Attach Fork Release Assets'
+name: 'Publish Files to the Fork Release'
 description: >
-  Creates the fork's GitHub release if it does not exist yet, then uploads the
-  given files with --clobber. Idempotent by design: build-android.yml triggers
-  on the same v* tag and may create or attach to the same release first.
+  Uploads the given files to the fork's release with --clobber. build-desktop-fork.yml
+  owns that release; this action deliberately does not create it, so a missing
+  release is an error rather than a silent second owner.
 
 inputs:
   files:
-    description: 'Newline-separated globs of the files to attach'
+    description: 'Newline-separated globs of the files to publish'
     required: true
 
 runs:
   using: 'composite'
   steps:
-    - name: Attach files to the release
+    - name: Publish files
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ github.ref_name }}
         REPO: ${{ github.repository }}
-        SHA: ${{ github.sha }}
         GLOBS: ${{ inputs.files }}
       run: |
         set -euo pipefail
@@ -39,25 +38,10 @@ runs:
         done <<< "$GLOBS"
         [ ${#files[@]} -gt 0 ] || { echo "::error::no inputs"; exit 1; }
 
-        note1="Fork build ${TAG}: macOS DMGs (arm64, x64), Linux"
-        note2="AppImage/deb and the Android APK."
-        note3="The macOS app is ad-hoc signed and NOT notarized."
-        note4="After installing it, run this once:"
-        note5='xattr -dr com.apple.quarantine'
-        note6='"/Applications/Super Productivity.app"'
-        notes="${note1} ${note2}"$'\n\n'"${note3} ${note4}"$'\n\n'
-        notes="${notes}${note5} ${note6}"
-
         if ! gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-          if gh release create "$TAG" --repo "$REPO" --target "$SHA" \
-            --title "$TAG" --notes "$notes"; then
-            echo "created release ${TAG}"
-          elif gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-            echo "release ${TAG} was created concurrently"
-          else
-            echo "::error::could not create release ${TAG}"
-            exit 1
-          fi
+          echo "::error::release ${TAG} does not exist"
+          echo "build-desktop-fork.yml owns it; check its create-release job"
+          exit 1
         fi
 
         gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
