@@ -2,13 +2,13 @@ name: Build Desktop (fork)
 
 # Fork-only release path for the desktop app. Upstream's build.yml needs Apple
 # notarization, a Windows signing service and snap store credentials, none of
-# which the fork has, so it stays disabled here. This workflow needs no secret
-# beyond GITHUB_TOKEN, and the repo is public, so it costs nothing to run.
+# which the fork has, so it stays disabled here. Nothing below needs a secret
+# beyond GITHUB_TOKEN, and the repo is public, so these runs cost nothing.
 on:
   push:
     tags:
       - v*
-    branches: [personal/desktop-release] # TEMPORARY dev harness; removed before merge
+    branches: [personal/desktop-release] # TEMPORARY; removed before merge
   workflow_dispatch:
 
 permissions:
@@ -19,3 +19,86 @@ permissions:
 concurrency:
   group: build-desktop-fork-${{ github.ref }}
   cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Electron build environment
+        uses: ./.github/actions/setup-electron-build
+
+      # v4.0.0
+      - name: Install npm Packages
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          command: npm i
+
+      - run: npm run env # Generate env.generated.ts
+
+      - name: Build Frontend & Electron
+        run: npm run build
+
+      # dist:only is the repo's own electron-builder entry point. Narrowing the
+      # target list here is what keeps the rpm and snap toolchains out of the
+      # fork build, and --publish never because the upload below owns the
+      # release.
+      - name: Package AppImage and deb
+        run: >
+          npm run dist:only -- --publish never
+          --linux AppImage deb
+
+      - name: Verify the Linux artifact set
+        run: |
+          set -euo pipefail
+          builds=.tmp/app-builds
+          appimage=$(find $builds -maxdepth 1 -name '*.AppImage' -print -quit)
+          deb=$(find $builds -maxdepth 1 -name '*.deb' -print -quit)
+          if [ -z "$appimage" ]; then
+            echo "::error::no AppImage produced"
+            exit 1
+          fi
+          if [ -z "$deb" ]; then
+            echo "::error::no .deb produced"
+            exit 1
+          fi
+          case "$appimage" in
+            *superProductivity-x86_64.AppImage) ;;
+            *) echo "::error::unexpected AppImage: $appimage"; exit 1 ;;
+          esac
+          case "$deb" in
+            *superProductivity-amd64.deb) ;;
+            *) echo "::error::unexpected deb: $deb"; exit 1 ;;
+          esac
+          # Regression guard for the patched desktop entry (#11117).
+          bash tools/assert-deb-desktop-exec.sh "$deb"
+
+      - name: Attach Linux build to the release
+        if: ${{ github.ref_type == 'tag' }}
+        uses: ./.github/actions/attach-fork-release
+        with:
+          files: |
+            .tmp/app-builds/*.AppImage
+            .tmp/app-builds/*.deb
+
+      - name: Keep the build as an artifact
+        if: ${{ github.ref_type != 'tag' }}
+        # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-desktop-build
+          path: |
+            .tmp/app-builds/*.AppImage
+            .tmp/app-builds/*.deb
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
