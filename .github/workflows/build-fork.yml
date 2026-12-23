@@ -14,7 +14,7 @@ name: Build (fork)
 on:
   push:
     branches:
-      - master
+      - fork
       - release/*
       - test/git-actions
     tags:
@@ -141,12 +141,12 @@ jobs:
           echo "${{ secrets.DROID_KEYSTORE_BASE_64 }}" \
             | base64 --decode > keystore.jks
 
-      # --- Per-push dev build (non-tag master pushes only) --------------------
-      # On plain master pushes the release-signed APK is otherwise
+      # --- Per-push dev build (non-tag fork pushes only) ---------------------
+      # On plain fork pushes the release-signed APK is otherwise
       # artifact-only;
       # here we stamp it with a dev versionCode and (after Build) ship it to the
       # Play `internal` track so a fresh build auto-updates on the phone. All
-      # steps are gated to refs/heads/master (non-tag), so the tag/release path
+      # steps are gated to refs/heads/fork (non-tag), so the tag/release path
       # is untouched. Nothing is committed — the versionCode is only
       # sed'd into
       # the working copy of build.gradle at build time.
@@ -155,7 +155,7 @@ jobs:
         # Dev distribution must never redden the release-critical build; on any
         # failure the downstream gates read '' and simply skip.
         continue-on-error: true
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/fork'
         run: node tools/android-dev-version-code.js
       - name: Apply dev versionCode
         id: applyvc
@@ -163,7 +163,7 @@ jobs:
         # release-critical build; on failure `applied` stays unset and the Play
         # upload below is skipped (the artifact build still succeeds).
         continue-on-error: true
-        if: github.ref_name == 'master' && steps.devvc.outputs.skip == 'false'
+        if: github.ref_name == 'fork' && steps.devvc.outputs.skip == 'false'
         env:
           CODE: ${{ steps.devvc.outputs.code }}
         run: |
@@ -185,10 +185,10 @@ jobs:
       # Keep-rule failures are silent (a stripped @JavascriptInterface method or
       # WorkManager worker builds fine, it just never runs) and
       # android-tests.yml
-      # only guards PRs — this workflow ships every master push straight to
+      # only guards PRs — this workflow ships every fork push straight to
       # the
       # Play internal track, so gate the publish on the mapping R8 produced.
-      # R8 runs per variant and both flavors ship from master, so check each
+      # R8 runs per variant and both flavors ship from fork, so check each
       # mapping — playRelease passing says nothing about fdroidRelease.
       # Deliberately NOT continue-on-error: shipping a build with a dead JS
       # bridge is worse than shipping nothing.
@@ -294,7 +294,7 @@ jobs:
           name: sup-android-release
           path: android/app/build/outputs/apk/**/*.apk
 
-      # Ship the dev-versioned APK to the Play `internal` track (non-tag master
+      # Ship the dev-versioned APK to the Play `internal` track (non-tag fork
       # pushes only, and only when the versionCode was actually applied). This
       # is
       # the same track the tag build stages real releases on below; dev builds
@@ -312,7 +312,7 @@ jobs:
         # errors must not fail the release-critical workflow.
         continue-on-error: true
         # yamllint disable rule:line-length
-        if: github.ref_name == 'master' && steps.applyvc.outputs.applied == 'true'
+        if: github.ref_name == 'fork' && steps.applyvc.outputs.applied == 'true'
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5
         # yamllint enable rule:line-length
         with:
@@ -328,13 +328,13 @@ jobs:
           tracks: internal
           status: completed
 
-      # Only master runs write the Gradle cache, and android-tests.yml (PR-only)
+      # Only fork runs write the Gradle cache, and android-tests.yml (PR-only)
       # restores it. Resolve its test classpaths here too, or every PR downloads
       # them from Maven Central again and can fail on its rate limit (429).
       # After the Play upload, so it cannot delay or break shipping a build.
       - name: Add Android test dependencies to the Gradle cache
         continue-on-error: true
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/fork'
         timeout-minutes: 5
         working-directory: android
         run: ./gradlew :app:resolveTestDependencies
