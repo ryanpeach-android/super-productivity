@@ -108,7 +108,12 @@ jobs:
           ssh://git@github.com/
 
       - name: 'Dependency Review'
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        # Fork guard: the action reads the dependency graph of the PR's base
+        # commit, which a fork does not have, so it fails with "Forbidden" (403)
+        # on every PR here. It only ever passes upstream.
+        if: >
+          !cancelled() && github.event_name == 'pull_request' &&
+          github.repository == 'super-productivity/super-productivity'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v4
 
   # Lint, unit tests, E2E and PWA/Lighthouse run in parallel instead of in one
