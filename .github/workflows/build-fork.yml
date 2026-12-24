@@ -459,11 +459,12 @@ jobs:
       - name: Setup Electron build environment
         uses: ./.github/actions/setup-electron-build
 
-      # electron-builder.yaml points mac.provisioningProfile at this path and
-      # the fork has no Apple secret to write it; an empty file is what
-      # upstream's empty-secret step would produce.
-      - name: Create an empty provisioning profile placeholder
-        run: touch embedded.provisionprofile
+      # No provisioning-profile placeholder here on purpose: electron-builder/
+      # osx-sign parse every referenced or auto-discovered *.provisionprofile
+      # with `security cms -D`, which dies on anything that is not a real CMS
+      # blob (an empty placeholder failed run 51508804440 with -8183(d)). The
+      # mac.provisioningProfile config reference is neutralized in "Package
+      # DMGs" below instead.
 
       # v4.0.0
       - name: Install npm Packages
@@ -493,10 +494,19 @@ jobs:
       #   app that carries no signature at all, so "unsigned" is not the
       #   cheaper option it looks like.
       # -c.dmg.sign=false: only the app inside the dmg is gatekeeper-relevant.
+      # -c.mac.provisioningProfile=: unset. electron-builder.yaml points
+      #   mac.provisioningProfile at embedded.provisionprofile for upstream's
+      #   Developer ID releases; the fork has no Apple profile to embed, and
+      #   both a missing and an empty profile crash signing (`security cms -D`
+      #   rejects anything but a real CMS blob). An empty value makes the
+      #   option falsy, so no profile is passed to osx-sign — and since no
+      #   *.provisionprofile file exists in the checkout, its cwd fallback
+      #   discovery finds nothing either and signs ad-hoc without one.
       - name: Package DMGs
         run: >
           npm run dist:only -- --publish never --mac dmg --arm64 --x64
           -c.mac.notarize=false -c.mac.identity=- -c.dmg.sign=false
+          -c.mac.provisioningProfile=
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # electron-builder skips code signing on pull-request builds ("Set
